@@ -6,6 +6,7 @@
 #include "IREquality.h"
 #include "IRMutator.h"
 #include "IROperator.h"
+#include "IRVisitor.h"
 #include "Simplify.h"
 #include "Solve.h"
 #include "Substitute.h"
@@ -189,15 +190,51 @@ class SimplifyUsingBounds : public IRMutator {
     struct ContainingLoop {
         string var;
         Interval i;
+        // The number of IR nodes in the interval's bounds.
+        int size;
     };
     vector<ContainingLoop> containing_loops;
+
+    // The most IR nodes a single proof may take in: the test itself plus
+    // the bounds substituted into it. A proof costs a CSE and a simplify
+    // of all of that for each variable the test uses, it is attempted at
+    // every integer min, max and comparison in the loop body, and a body
+    // with many inlined stages has both many of those and very large
+    // bounds (each a min or max over all of the stages), so without a
+    // limit the pass is quadratic in the size of the body. The proofs
+    // that succeed are small: they cancel a loop variable against the
+    // loop bounds.
+    static const int max_proof_size = 256;
+
+    static int count_nodes(const Expr &e) {
+        struct Count : public IRGraphVisitor {
+            int nodes = 0;
+            void include(const Expr &e) override {
+                nodes++;
+                IRGraphVisitor::include(e);
+            }
+        } count;
+        if (e.defined()) {
+            count.include(e);
+        }
+        return count.nodes;
+    }
+
+    static int count_nodes(const Interval &i) {
+        return (i.has_lower_bound() ? count_nodes(i.min) : 0) +
+               (i.has_upper_bound() && !i.max.same_as(i.min) ? count_nodes(i.max) : 0);
+    }
 
     using IRMutator::visit;
 
     // Can we prove a condition over the non-rectangular domain of the for loops we're in?
     bool provably_true_over_domain(Expr test) {
+        int budget = max_proof_size - count_nodes(test);
+        if (budget < 0) {
+            return false;
+        }
         debug(3) << "Attempting to prove: " << test << "\n";
-        for (const auto &[var, interval] : reverse_view(containing_loops)) {
+        for (const auto &[var, interval, size] : reverse_view(containing_loops)) {
             // Because the domain is potentially non-rectangular, we
             // need to take each variable one-by-one, simplifying in
             // between to allow for cancellations of the bounds of
@@ -206,6 +243,8 @@ class SimplifyUsingBounds : public IRMutator {
                 break;
             } else if (!expr_uses_var(test, var)) {
                 continue;
+            } else if ((budget -= size) < 0) {
+                return false;
             } else if (interval.is_bounded() &&
                        can_prove(interval.min == interval.max) &&
                        expr_uses_var(test, var)) {
@@ -314,7 +353,7 @@ class SimplifyUsingBounds : public IRMutator {
         Expr value = mutate(op->value);
         decltype(op->body) body;
         if (value.type() == Int(32) && is_pure(value)) {
-            containing_loops.push_back({op->name, {value, value}});
+            containing_loops.push_back({op->name, {value, value}, count_nodes(value)});
             body = mutate(op->body);
             containing_loops.pop_back();
         } else {
@@ -335,7 +374,7 @@ class SimplifyUsingBounds : public IRMutator {
         // Simplify the loop bounds.
         Expr min = mutate(op->min);
         Expr max = mutate(op->max);
-        containing_loops.push_back({op->name, {min, max}});
+        containing_loops.push_back({op->name, {min, max}, count_nodes(min) + count_nodes(max)});
         Stmt body = mutate(op->body);
         containing_loops.pop_back();
         return For::make(op->name, min, max, op->for_type, op->partition_policy, op->device_api, body);
@@ -343,7 +382,7 @@ class SimplifyUsingBounds : public IRMutator {
 
 public:
     SimplifyUsingBounds(const string &v, const Interval &i) {
-        containing_loops.push_back({v, i});
+        containing_loops.push_back({v, i, count_nodes(i)});
     }
 
     SimplifyUsingBounds() = default;
