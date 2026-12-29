@@ -13,8 +13,61 @@ namespace Halide {
 namespace Internal {
 namespace {
 
+// Replaces each vector variable bound by an enclosing let with its value.
+class ExpandVectorLets : public IRMutator {
+    using IRMutator::visit;
+
+    const Scope<Expr> &lets;
+
+    Expr visit(const Variable *op) override {
+        if (op->type.is_vector()) {
+            if (const Expr *value = lets.find(op->name)) {
+                return mutate(*value);
+            }
+        }
+        return op;
+    }
+
+public:
+    explicit ExpandVectorLets(const Scope<Expr> &lets)
+        : lets(lets) {
+    }
+};
+
 class FlattenRamps : public IRMutator {
     using IRMutator::visit;
+
+    // The vector lets in scope. A load whose index is written in terms of
+    // one (common subexpression elimination names a vector index shared by
+    // several loads) is a bounded span of indices all the same, and is
+    // recognised as one by looking through the let.
+    Scope<Expr> vector_lets;
+
+    Expr visit(const Let *op) override {
+        if (!op->value.type().is_vector()) {
+            return IRMutator::visit(op);
+        }
+        Expr value = mutate(op->value);
+        ScopedBinding<Expr> bind(vector_lets, op->name, op->value);
+        Expr body = mutate(op->body);
+        if (value.same_as(op->value) && body.same_as(op->body)) {
+            return op;
+        }
+        return Let::make(op->name, std::move(value), std::move(body));
+    }
+
+    Stmt visit(const LetStmt *op) override {
+        if (!op->value.type().is_vector()) {
+            return IRMutator::visit(op);
+        }
+        Expr value = mutate(op->value);
+        ScopedBinding<Expr> bind(vector_lets, op->name, op->value);
+        Stmt body = mutate(op->body);
+        if (value.same_as(op->value) && body.same_as(op->body)) {
+            return op;
+        }
+        return LetStmt::make(op->name, std::move(value), std::move(body));
+    }
 
     Expr visit(const Ramp *op) override {
         if (op->base.type().is_vector()) {
@@ -74,7 +127,8 @@ class FlattenRamps : public IRMutator {
             is_const_one(op->predicate) &&
             (ramp == nullptr || ramp->lanes < lanes)) {
 
-            Interval bounds_of_lanes = bounds_of_expr_in_scope(op->index, Scope<Interval>::empty_scope());
+            const Expr index = ExpandVectorLets(vector_lets)(op->index);
+            Interval bounds_of_lanes = bounds_of_expr_in_scope(index, Scope<Interval>::empty_scope());
             Expr min_lane;
             if (!bounds_of_lanes.has_lower_bound()) {
                 return IRMutator::visit(op);
@@ -85,7 +139,7 @@ class FlattenRamps : public IRMutator {
             // Extract each index as a scalar
             vector<Expr> indices(lanes);
             for (int i = 0; i < lanes; i++) {
-                indices[i] = extract_lane(op->index, i);
+                indices[i] = extract_lane(index, i);
             }
 
             // Check if the other indices are just the min index plus a constant
